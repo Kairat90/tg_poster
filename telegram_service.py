@@ -4,13 +4,44 @@ import logging
 import random
 import re
 import sqlite3
+import sys
 import threading
 from concurrent.futures import Future
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from telethon import TelegramClient, events, functions
+from telethon import TelegramClient, errors, events, functions
+from telethon.tl.types import MessageEntityTextUrl
+
+_UNSET = object()
+
+
+def _qr_matrix(url: str) -> list[list[bool]]:
+    import qrcode
+
+    code = qrcode.QRCode(border=2)
+    code.add_data(url)
+    code.make(fit=True)
+    return code.get_matrix()
+
+
+def _matrix_to_svg(matrix: list[list[bool]]) -> str:
+    scale = 8
+    size = len(matrix) * scale
+    rects: list[str] = []
+    for y, row in enumerate(matrix):
+        for x, cell in enumerate(row):
+            if cell:
+                rects.append(
+                    f'<rect x="{x * scale}" y="{y * scale}" width="{scale}" height="{scale}"/>'
+                )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+        f'shape-rendering="crispEdges">'
+        f'<rect width="100%" height="100%" fill="#ffffff"/>'
+        f'<g fill="#111111">{"".join(rects)}</g></svg>'
+    )
 
 
 class TelegramService:
@@ -28,6 +59,15 @@ class TelegramService:
         self._running_lock = asyncio.Lock()
         self._monitor_sources: list[dict] = []
         self._monitor_rules: list[dict] = []
+        self._prompt_lock = threading.Lock()
+        self._auth_prompt_request: dict | None = None
+        self._services_started = False
+        self._qr_task: asyncio.Task | None = None
+        self._login_hint = ""
+        self._qr_matrix: list[list[bool]] | None = None
+        self._qr_svg = ""
+        self._needs_password = False
+        self._authorized = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -47,6 +87,136 @@ class TelegramService:
 
     def get_status(self) -> str:
         return self.status
+
+    def _set_status(self, value: str) -> None:
+        self.status = value
+        try:
+            self.repository.set_runtime_value("worker_status", value)
+        except Exception:
+            self.logger.debug("Не удалось сохранить статус worker.", exc_info=True)
+
+    def get_login_info(self) -> dict:
+        return {
+            "status": self.status,
+            "hint": self._login_hint,
+            "qr_svg": self._qr_svg,
+            "qr_matrix": self._qr_matrix,
+            "needs_password": self._needs_password,
+            "authorized": self._authorized,
+        }
+
+    def submit_login_code(self, code: str) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._submit_login_code(code), self._loop)
+            return
+        self.repository.enqueue_system_command("auth_submit_code", code)
+
+    def submit_login_password(self, password: str) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._complete_password(password), self._loop)
+            return
+        self.repository.enqueue_system_command("auth_submit_password", password)
+
+    def request_login_code(self) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._request_login_code(), self._loop)
+            return
+        self.repository.enqueue_system_command("auth_request_code")
+
+    def _publish_login(
+        self,
+        *,
+        hint: str | None = None,
+        matrix: list[list[bool]] | None | object = _UNSET,
+        needs_password: bool | None = None,
+        authorized: bool | None = None,
+    ) -> None:
+        if hint is not None:
+            self._login_hint = hint
+        if matrix is not _UNSET:
+            self._qr_matrix = matrix  # type: ignore[assignment]
+            self._qr_svg = _matrix_to_svg(matrix) if matrix else ""
+        if needs_password is not None:
+            self._needs_password = needs_password
+        if authorized is not None:
+            self._authorized = authorized
+            if authorized:
+                self._qr_matrix = None
+                self._qr_svg = ""
+        try:
+            self.repository.set_runtime_value("login_hint", self._login_hint)
+            self.repository.set_runtime_value("login_qr_svg", self._qr_svg)
+            self.repository.set_runtime_value("login_needs_password", "1" if self._needs_password else "0")
+            self.repository.set_runtime_value("login_authorized", "1" if self._authorized else "0")
+        except Exception:
+            self.logger.debug("Не удалось сохранить состояние входа.", exc_info=True)
+
+    def _console_prompt_available(self) -> bool:
+        stdin = sys.stdin
+        if stdin is None:
+            return False
+        isatty = getattr(stdin, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            return bool(isatty())
+        except Exception:
+            return False
+
+    def _ask_user(self, prompt: str, secret: bool = False) -> str:
+        if self._console_prompt_available():
+            if secret:
+                import getpass
+
+                value = getpass.getpass(prompt + " ")
+            else:
+                value = input(prompt + " ")
+            value = (value or "").strip()
+            if not value:
+                raise RuntimeError("Авторизация Telegram отменена.")
+            return value
+
+        request = {
+            "prompt": prompt,
+            "secret": secret,
+            "value": None,
+            "opened": False,
+            "event": threading.Event(),
+        }
+        with self._prompt_lock:
+            self._auth_prompt_request = request
+        self.status = "Ожидание ввода в окне Telegram"
+        self.logger.info("Запрошен ввод в окне: %s", prompt.split("\n", maxsplit=1)[0])
+        if not request["event"].wait(timeout=300):
+            raise RuntimeError(
+                "Не дождались ввода кода Telegram. Окно программы должно быть открыто."
+            )
+        value = (request.get("value") or "").strip()
+        if not value:
+            raise RuntimeError("Авторизация Telegram отменена.")
+        return value
+
+    def present_auth_prompt(self, parent) -> None:
+        """Показать запрос кода/пароля. Вызывать только из главного потока окна."""
+        with self._prompt_lock:
+            request = self._auth_prompt_request
+            if request is None or request.get("opened"):
+                return
+            request["opened"] = True
+
+        from tkinter import simpledialog
+
+        value = simpledialog.askstring(
+            "Telegram",
+            request["prompt"],
+            show="*" if request.get("secret") else None,
+            parent=parent,
+        )
+        request["value"] = value
+        with self._prompt_lock:
+            if self._auth_prompt_request is request:
+                self._auth_prompt_request = None
+        request["event"].set()
 
     def refresh_scheduler(self) -> None:
         self.repository.enqueue_system_command("reload_scheduler")
@@ -79,53 +249,158 @@ class TelegramService:
 
     async def _async_start(self) -> None:
         if not self.settings.telegram_ready:
-            self.status = "Не заданы TG_API_ID / TG_API_HASH"
+            self._set_status("Не заданы TG_API_ID / TG_API_HASH")
             self.logger.warning(
                 "Не заданы учетные данные Telegram. Создайте .env или укажите переменные окружения."
             )
             return
 
         try:
-            self.status = "Подключение к Telegram..."
+            self._set_status("Подключение к Telegram...")
             self._client = TelegramClient(
                 str(self.settings.session_path),
                 self.settings.api_id,
                 self.settings.api_hash,
             )
             await self._client.connect()
+            self._command_loop_task = self._loop.create_task(self._run_command_loop())
 
             if not await self._client.is_user_authorized():
-                self.status = "Требуется авторизация"
-                self.logger.warning(
-                    "Сессия Telegram не авторизована. При первом запуске приложение может запросить код или пароль в консоли."
+                self._set_status("Нужен вход в Telegram")
+                self._publish_login(
+                    hint=(
+                        "SMS не придёт. На телефоне откройте Telegram → Настройки → "
+                        "Устройства → Подключить устройство и отсканируйте QR."
+                    ),
+                    authorized=False,
                 )
-                await self._client.start(
-                    phone=self.settings.phone or None,
-                    password=self.settings.password or None,
-                )
+                self.logger.warning("Сессия Telegram не авторизована. Ожидание входа по QR.")
+                self._qr_task = self._loop.create_task(self._qr_login_loop())
+                return
 
-            self.status = "Telegram подключен"
-            self.logger.info("Аккаунт Telegram подключен.")
-
-            self._scheduler = AsyncIOScheduler()
-            await self._reload_monitoring()
-            self._register_monitor_handlers()
-            await self._reload_scheduler()
-            self._scheduler.start()
-            self._job_loop_task = self._loop.create_task(self._run_job_loop())
-            self._command_loop_task = self._loop.create_task(self._run_command_loop())
-            self.status = "Расписание запущено"
-            self.logger.info("Планировщик запущен.")
+            await self._on_authorized()
         except Exception as exc:
             if self._is_session_locked_error(exc):
-                self.status = "Сессия Telegram занята другим экземпляром приложения"
+                self._set_status("Сессия Telegram занята другим экземпляром приложения")
                 self.logger.error(
                     "Сессия Telegram заблокирована другим процессом. "
                     "Закройте другие экземпляры tg_poster.exe / python, которые используют тот же my_account.session."
                 )
                 return
-            self.status = f"Ошибка запуска: {exc}"
+            self._set_status(f"Ошибка запуска: {exc}")
             self.logger.exception("Ошибка запуска Telegram: %s", exc)
+
+    async def _on_authorized(self) -> None:
+        if self._services_started:
+            return
+        self._services_started = True
+        current_task = asyncio.current_task()
+        if self._qr_task and self._qr_task is not current_task and not self._qr_task.done():
+            self._qr_task.cancel()
+        self._publish_login(hint="", matrix=None, needs_password=False, authorized=True)
+        self._set_status("Telegram подключен")
+        self.logger.info("Аккаунт Telegram подключен.")
+
+        self._scheduler = AsyncIOScheduler()
+        await self._reload_monitoring()
+        self._register_monitor_handlers()
+        await self._reload_scheduler()
+        self._scheduler.start()
+        self._job_loop_task = self._loop.create_task(self._run_job_loop())
+        self._set_status("Расписание запущено")
+        self.logger.info("Планировщик запущен.")
+
+    async def _qr_login_loop(self) -> None:
+        while not self._authorized:
+            try:
+                qr_login = await self._client.qr_login()
+                matrix = _qr_matrix(qr_login.url)
+                self._publish_login(matrix=matrix)
+                self._set_status("Нужен вход: отсканируйте QR")
+                await qr_login.wait()
+                if not await self._client.is_user_authorized():
+                    await self._complete_password(self.settings.password)
+                    continue
+                await self._on_authorized()
+                return
+            except errors.SessionPasswordNeededError:
+                await self._complete_password(self.settings.password)
+                if self._authorized:
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.logger.exception("Ошибка QR-входа: %s", exc)
+                self._publish_login(hint=f"Не удалось показать QR: {exc}")
+                self._set_status("Ошибка входа в Telegram")
+                await asyncio.sleep(5)
+
+    async def _request_login_code(self) -> None:
+        if not self._client:
+            self._publish_login(hint="Telegram ещё не подключён.")
+            return
+        if not self.settings.phone:
+            self._publish_login(hint="В .env не задан TG_PHONE.")
+            return
+        try:
+            sent = await self._client.send_code_request(self.settings.phone)
+        except errors.FloodWaitError as exc:
+            self._publish_login(hint=f"Слишком много запросов. Подождите {int(exc.seconds)} сек.")
+            return
+        except Exception as exc:
+            self.logger.exception("Не удалось запросить код: %s", exc)
+            self._publish_login(hint=f"Не удалось запросить код: {exc}")
+            return
+
+        kind = type(getattr(sent, "type", None)).__name__
+        if kind == "SentCodeTypeApp":
+            hint = "Код пришёл в приложение Telegram, в чат «Telegram». SMS не будет."
+        elif "Sms" in kind:
+            hint = "Код отправлен по SMS."
+        elif "Call" in kind:
+            hint = "Telegram продиктует код звонком."
+        else:
+            hint = "Код запрошен. Проверьте приложение Telegram."
+        self._publish_login(hint=hint)
+        self._set_status("Введите код из Telegram")
+
+    async def _submit_login_code(self, code: str) -> None:
+        code = (code or "").strip()
+        if not self._client or not code:
+            self._publish_login(hint="Введите код из Telegram.")
+            return
+        try:
+            await self._client.sign_in(self.settings.phone, code)
+        except errors.SessionPasswordNeededError:
+            await self._complete_password(self.settings.password)
+            return
+        except Exception as exc:
+            self.logger.exception("Код входа не принят: %s", exc)
+            self._publish_login(hint=f"Код не принят: {exc}")
+            return
+        await self._on_authorized()
+
+    async def _complete_password(self, password: str) -> None:
+        if not self._client:
+            return
+        if not password:
+            self._publish_login(
+                hint="Нужен пароль двухфакторной защиты из .env (TG_PASSWORD).",
+                needs_password=True,
+            )
+            self._set_status("Нужен пароль Telegram")
+            return
+        try:
+            await self._client.sign_in(password=password)
+        except errors.PasswordHashInvalidError:
+            self._publish_login(hint="Пароль двухфакторной защиты не подошёл.", needs_password=True)
+            self._set_status("Неверный пароль Telegram")
+            return
+        except Exception as exc:
+            self.logger.exception("Пароль Telegram не принят: %s", exc)
+            self._publish_login(hint=f"Пароль не принят: {exc}", needs_password=True)
+            return
+        await self._on_authorized()
 
     async def _async_stop(self) -> None:
         try:
@@ -135,6 +410,9 @@ class TelegramService:
             if self._job_loop_task:
                 self._job_loop_task.cancel()
                 self._job_loop_task = None
+            if self._qr_task:
+                self._qr_task.cancel()
+                self._qr_task = None
             if self._command_loop_task:
                 self._command_loop_task.cancel()
                 self._command_loop_task = None
@@ -143,7 +421,7 @@ class TelegramService:
                 await self._client.disconnect()
                 self._client = None
         finally:
-            self.status = "Остановлено"
+            self._set_status("Остановлено")
             if self._loop and self._loop.is_running():
                 self._loop.call_soon(self._loop.stop)
 
@@ -169,7 +447,7 @@ class TelegramService:
                 misfire_grace_time=300,
             )
 
-        self.logger.info("Расписание обновлено, активных задач: %s.", len(self._scheduler.get_jobs()))
+        self.logger.info("Расписание обновлено, всего задач: %s.", len(self._scheduler.get_jobs()))
 
     def _next_run_datetime(self, time_of_day: str) -> datetime:
         hour_text, minute_text = time_of_day.split(":", maxsplit=1)
@@ -216,6 +494,12 @@ class TelegramService:
                     await self._reload_monitoring()
                 if command["command"] == "run_monitor_test":
                     await self._run_monitor_test(command.get("payload", ""))
+                if command["command"] == "auth_request_code":
+                    await self._request_login_code()
+                if command["command"] == "auth_submit_code":
+                    await self._submit_login_code(command.get("payload") or "")
+                if command["command"] == "auth_submit_password":
+                    await self._complete_password(command.get("payload") or "")
             finally:
                 self.repository.complete_system_command(command["id"])
 
@@ -242,6 +526,24 @@ class TelegramService:
                         job["id"],
                         exc,
                     )
+
+    def _post_link_entities(
+        self,
+        text: str,
+        post_url: str,
+        link_text: str,
+    ) -> list[MessageEntityTextUrl] | None:
+        url = (post_url or "").strip()
+        fragment = (link_text or "").strip()
+        if not url or not fragment or not text:
+            return None
+        start = text.find(fragment)
+        if start < 0:
+            self.logger.warning("Фрагмент ссылки не найден в тексте, сообщение уйдёт без ссылки.")
+            return None
+        offset = len(text[:start].encode("utf-16-le")) // 2
+        length = len(fragment.encode("utf-16-le")) // 2
+        return [MessageEntityTextUrl(offset=offset, length=length, url=url)]
 
     async def _publish_ad(self, ad_id: int, slot_key: str, manual: bool = False) -> None:
         if not self._client:
@@ -277,11 +579,17 @@ class TelegramService:
                     continue
 
                 topic_id = target.get("topic_id")
+                link_entities = self._post_link_entities(
+                    payload["text"],
+                    payload.get("post_url", ""),
+                    payload.get("link_text", ""),
+                )
                 if len(media_files) > 1:
                     await self._client.send_file(
                         target["chat_ref"],
                         media_files,
                         caption=payload["text"],
+                        formatting_entities=link_entities,
                         reply_to=topic_id,
                     )
                 elif len(media_files) == 1:
@@ -289,12 +597,15 @@ class TelegramService:
                         target["chat_ref"],
                         media_files[0],
                         caption=payload["text"],
+                        formatting_entities=link_entities,
                         reply_to=topic_id,
                     )
                 else:
                     await self._client.send_message(
                         target["chat_ref"],
                         payload["text"],
+                        formatting_entities=link_entities,
+                        link_preview=False,
                         reply_to=topic_id,
                     )
 

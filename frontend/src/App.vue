@@ -5,9 +5,14 @@
         <p class="eyebrow">Telegram Automation</p>
         <h1>TG Poster</h1>
       </div>
-      <div class="status-card">
-        <span class="status-label">Статус</span>
-        <strong>{{ state.status }}</strong>
+      <div class="topbar-controls">
+        <button class="secondary theme-toggle" type="button" @click="toggleTheme">
+          {{ state.theme === "futuristic" ? "Светлая тема" : "Футуристичная тема" }}
+        </button>
+        <div class="status-card">
+          <span class="status-label">Статус</span>
+          <strong>{{ state.status }}</strong>
+        </div>
       </div>
     </header>
 
@@ -30,6 +35,39 @@
       {{ state.error }}
     </div>
 
+    <section v-if="state.auth.checked && !state.auth.authorized" class="panel login-panel">
+      <div class="panel-header panel-header--stacked">
+        <div>
+          <h2>Вход в Telegram</h2>
+          <p class="panel-subtitle">{{ state.auth.hint || "Подготовка входа..." }}</p>
+        </div>
+      </div>
+      <div class="login-grid">
+        <div class="qr-box" v-html="state.auth.qr_svg"></div>
+        <form class="login-form" @submit.prevent="submitLoginCode">
+          <p>
+            На телефоне: Telegram → Настройки → Устройства → Подключить устройство.
+            Если QR не сканируется, запросите код и откройте служебный чат «Telegram».
+          </p>
+          <label>
+            Код
+            <input v-model="state.auth.code" type="text" inputmode="numeric" placeholder="5 цифр из чата" />
+          </label>
+          <div class="login-actions">
+            <button type="submit">Войти по коду</button>
+            <button class="secondary" type="button" @click="requestLoginCode">Запросить код в чат</button>
+          </div>
+          <template v-if="state.auth.needs_password">
+            <label>
+              Пароль 2FA
+              <input v-model="state.auth.password" type="password" />
+            </label>
+            <button type="button" @click="submitLoginPassword">Подтвердить пароль</button>
+          </template>
+        </form>
+      </div>
+    </section>
+
     <section v-if="state.activeTab === 'ads'" class="layout two-column">
       <div class="panel list-panel">
         <div class="panel-header">
@@ -50,6 +88,27 @@
             <span>{{ ad.schedule_count }} врем. • {{ ad.target_count }} каналов</span>
           </button>
           <div v-if="!state.ads.length" class="empty-state">Объявлений пока нет.</div>
+        </div>
+        <div class="occupied-block">
+          <h3>Занятое время</h3>
+          <p class="panel-subtitle">Все посты по возрастанию. «Совпадает» — это одно и то же время.</p>
+          <div class="list-stack">
+            <button
+              v-for="slot in state.occupiedTimes"
+              :key="`${slot.ad_id}-${slot.time}`"
+              class="list-card as-button"
+              :class="{ shared: slot.shared }"
+              type="button"
+              @click="selectAd(slot.ad_id)"
+            >
+              <strong>{{ slot.time }}</strong>
+              <span>
+                {{ slot.title }}{{ slot.is_active ? "" : " · выкл" }}
+                · каждые {{ slot.interval_days }} дн.{{ slot.shared ? " · совпадает" : "" }}
+              </span>
+            </button>
+            <div v-if="!state.occupiedTimes.length" class="empty-state">Времени пока нет.</div>
+          </div>
         </div>
       </div>
 
@@ -80,7 +139,20 @@
 
           <label class="field-card full-width">
             <span>Текст</span>
-            <textarea v-model="state.adForm.text" rows="8" required />
+            <textarea ref="adTextBox" v-model="state.adForm.text" rows="8" required />
+          </label>
+
+          <label class="field-card full-width">
+            <span>Ссылка на пост</span>
+            <input v-model="state.adForm.post_url" type="text" placeholder="https://t.me/group/123" />
+            <small>Ссылкой станет только выбранный фрагмент текста, не всё объявление.</small>
+          </label>
+
+          <label class="field-card full-width">
+            <span>Текст ссылки</span>
+            <input v-model="state.adForm.link_text" type="text" placeholder="Продам ссд" />
+            <small>Выделите слова в тексте и нажмите кнопку, либо впишите фрагмент вручную.</small>
+            <button class="secondary" type="button" @click="takeLinkText">Взять выделенное</button>
           </label>
 
           <label class="field-card">
@@ -132,6 +204,7 @@
             <button type="submit" :disabled="state.savingAd">
               {{ state.savingAd ? "Сохранение..." : "Сохранить объявление" }}
             </button>
+            <button v-if="state.adForm.id" type="button" class="secondary" @click="copyAd">Скопировать</button>
             <button v-if="state.adForm.id" type="button" class="secondary" @click="resetAdForm">Сбросить выбор</button>
           </div>
         </form>
@@ -419,7 +492,7 @@
         <table class="log-table">
           <thead>
             <tr>
-              <th>Время</th>
+              <th class="time-col">Время</th>
               <th>Статус</th>
               <th>Объявление</th>
               <th>Канал</th>
@@ -428,7 +501,7 @@
           </thead>
           <tbody>
             <tr v-for="row in state.logs" :key="row.id">
-              <td>{{ row.published_at }}</td>
+              <td class="time-col">{{ formatLogTimestamp(row.published_at) }}</td>
               <td>{{ row.status }}</td>
               <td>{{ row.ad_title }}</td>
               <td>{{ row.target_name || row.target_chat_ref || "неизвестный канал" }}</td>
@@ -441,23 +514,151 @@
         </table>
       </div>
     </section>
+
+    <section v-if="state.activeTab === 'help'" class="layout help-layout">
+      <div class="panel help-panel">
+        <div class="panel-header panel-header--stacked">
+          <div>
+            <h2>Справка</h2>
+            <p class="panel-subtitle">
+              Как перенести приложение на другой ПК и как подключить другой Telegram-аккаунт.
+            </p>
+          </div>
+        </div>
+
+        <div class="help-stack">
+          <article class="help-card">
+            <h3>1. Что нужно рядом с `tg_poster.exe`</h3>
+            <p>Положите exe в отдельную папку и добавьте рядом:</p>
+            <ul>
+              <li><code>.env</code> — настройки Telegram и веб-сервера</li>
+              <li><code>frontend/dist/</code> — собранный интерфейс (иначе страница <code>/app</code> не откроется)</li>
+              <li>папка <code>media/</code> — создастся сама; сюда складываются загруженные файлы</li>
+              <li><code>database.db</code> — создастся сама; база объявлений и каналов</li>
+              <li><code>my_account.session</code> — появляется после первой успешной авторизации</li>
+            </ul>
+            <p>
+              Для режима «один exe без отдельного worker» в <code>.env</code> укажите
+              <code>EMBEDDED_WORKER_ENABLED=1</code>.
+            </p>
+          </article>
+
+          <article class="help-card">
+            <h3>2. Перенос на другой ПК</h3>
+            <ol>
+              <li>Скопируйте на новый ПК папку с <code>tg_poster.exe</code> и <code>frontend/dist/</code>.</li>
+              <li>
+                Создайте новый <code>.env</code> (или скопируйте и отредактируйте). Минимум:
+                <code>TG_API_ID</code>, <code>TG_API_HASH</code>, <code>TG_PHONE</code>,
+                <code>WEB_HOST=127.0.0.1</code>, <code>WEB_PORT=8000</code>,
+                <code>EMBEDDED_WORKER_ENABLED=1</code>.
+              </li>
+              <li>
+                Если нужен <strong>тот же</strong> Telegram-аккаунт — скопируйте ещё
+                <code>my_account.session</code> (и при наличии <code>my_account.session-journal</code>).
+              </li>
+              <li>
+                Если нужен <strong>другой</strong> пользователь — <strong>не копируйте</strong>
+                session-файл. На новом ПК он создастся после входа.
+              </li>
+              <li>
+                Запустите <code>tg_poster.exe</code> и откройте в браузере
+                <code>http://127.0.0.1:8000/app</code>.
+              </li>
+              <li>
+                Приложение должно работать, пока exe запущен. Если закрыть процесс — публикации остановятся.
+              </li>
+            </ol>
+            <p class="help-note">
+              Не копируйте чужой <code>.env</code> и session на чужой компьютер, если не хотите делиться аккаунтом.
+              <code>api_id</code> / <code>api_hash</code> можно взять на
+              <a href="https://my.telegram.org" target="_blank" rel="noopener noreferrer">my.telegram.org</a>.
+            </p>
+          </article>
+
+          <article class="help-card">
+            <h3>3. Другой пользователь Telegram</h3>
+            <p>Да, можно. Подключается аккаунт, чей номер указан в <code>.env</code> и чья сессия сохранена локально.</p>
+            <ol>
+              <li>Полностью закройте приложение (все окна <code>tg_poster.exe</code> / python / worker).</li>
+              <li>
+                Удалите файлы сессии в папке с exe:
+                <code>my_account.session</code> и при наличии <code>my_account.session-journal</code>.
+              </li>
+              <li>В <code>.env</code> укажите новый номер в <code>TG_PHONE</code> (и <code>TG_PASSWORD</code>, если есть 2FA).</li>
+              <li>Запустите приложение заново.</li>
+              <li>
+                При первом входе отсканируйте QR в Telegram на телефоне: Настройки → Устройства →
+                Подключить устройство. Код по SMS не приходит, он появляется в чате «Telegram».
+              </li>
+            </ol>
+            <p class="help-note">
+              Важно: публикации идут от имени того аккаунта, который вошёл.
+              Этот аккаунт должен иметь право писать в выбранные каналы/группы.
+              Одновременно два экземпляра с одним и тем же <code>my_account.session</code> запускать нельзя.
+            </p>
+          </article>
+
+          <article class="help-card">
+            <h3>4. Пример `.env`</h3>
+            <pre class="help-code">TG_API_ID=12345678
+TG_API_HASH=your_api_hash
+TG_PHONE=+77001234567
+TG_PASSWORD=
+WEB_HOST=127.0.0.1
+WEB_PORT=8000
+EMBEDDED_WORKER_ENABLED=1</pre>
+          </article>
+
+          <article class="help-card">
+            <h3>5. Частые проблемы</h3>
+            <ul>
+              <li>
+                <strong>Страница не открывается / 503</strong> — нет папки <code>frontend/dist</code> рядом с exe.
+                Соберите фронт командой <code>npm run build</code> в каталоге <code>frontend</code> и скопируйте
+                результат.
+              </li>
+              <li>
+                <strong>«Сессия занята»</strong> — уже запущен другой экземпляр с тем же session-файлом. Закройте его.
+              </li>
+              <li>
+                <strong>Статус не «Telegram подключен»</strong> — проверьте <code>.env</code>, номер телефона и что
+                сессия авторизована. Для первой авторизации удобнее один раз войти через консольный запуск
+                (<code>worker_main.py</code> / сборка без режима windowed), чтобы ввести код.
+              </li>
+              <li>
+                <strong>Объявления не публикуются</strong> — при <code>EMBEDDED_WORKER_ENABLED=0</code> нужен отдельный
+                worker. Для одного exe поставьте <code>1</code>.
+              </li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup>
-import { onMounted, reactive } from "vue";
+import { onMounted, reactive, ref } from "vue";
+
+const adTextBox = ref(null);
 
 const tabs = [
   { id: "ads", label: "Объявления" },
   { id: "targets", label: "Каналы" },
   { id: "monitor", label: "Мониторинг" },
   { id: "logs", label: "Логи" },
+  { id: "help", label: "Справка" },
 ];
+
+const LOG_LIMIT = 15;
 
 const emptyAdForm = () => ({
   id: null,
   title: "",
   text: "",
+  post_url: "",
+  link_text: "",
   timesInput: "",
   interval_days: 1,
   is_active: true,
@@ -504,11 +705,22 @@ const emptyMonitorTestState = () => ({
 });
 
 const state = reactive({
+  theme: "futuristic",
   status: "Загрузка...",
   message: "",
   error: "",
+  auth: {
+    checked: false,
+    authorized: false,
+    hint: "",
+    qr_svg: "",
+    needs_password: false,
+    code: "",
+    password: "",
+  },
   activeTab: "ads",
   ads: [],
+  occupiedTimes: [],
   targets: [],
   logs: [],
   monitor_sources: [],
@@ -536,6 +748,41 @@ function setError(message = "") {
   state.message = "";
 }
 
+function normalizeLogs(items) {
+  return [...(items || [])]
+    .sort((left, right) => {
+      const leftTimestamp = Date.parse(left.published_at || "");
+      const rightTimestamp = Date.parse(right.published_at || "");
+      return (Number.isNaN(rightTimestamp) ? 0 : rightTimestamp) - (Number.isNaN(leftTimestamp) ? 0 : leftTimestamp);
+    })
+    .slice(0, LOG_LIMIT);
+}
+
+function formatLogTimestamp(value) {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value || "-";
+  }
+  const pad = (number) => String(number).padStart(2, "0");
+  const hours = pad(parsed.getHours());
+  const minutes = pad(parsed.getMinutes());
+  const seconds = pad(parsed.getSeconds());
+  const day = pad(parsed.getDate());
+  const month = pad(parsed.getMonth() + 1);
+  const year = pad(parsed.getFullYear() % 100);
+  return `${hours}:${minutes}:${seconds}--(${day}.${month}.${year})`;
+}
+
+function applyTheme(theme) {
+  state.theme = theme === "light" ? "light" : "futuristic";
+  document.body.setAttribute("data-theme", state.theme);
+  window.localStorage.setItem("tg-poster-theme", state.theme);
+}
+
+function toggleTheme() {
+  applyTheme(state.theme === "futuristic" ? "light" : "futuristic");
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, options);
   const contentType = response.headers.get("content-type") || "";
@@ -551,11 +798,41 @@ function formatTargetLabel(target) {
   return target.topic_title ? `${base} | тема: ${target.topic_title}` : base;
 }
 
+function takeLinkText() {
+  const element = adTextBox.value;
+  if (!element) {
+    return;
+  }
+  const selected = state.adForm.text.slice(element.selectionStart, element.selectionEnd).trim();
+  if (!selected) {
+    setError("Сначала выделите в тексте слова, которые должны быть ссылкой.");
+    return;
+  }
+  state.adForm.link_text = selected;
+  setMessage("");
+}
+
+function copyAd() {
+  if (!state.adForm.id) {
+    setError("Сначала выберите объявление.");
+    return;
+  }
+  state.adForm = {
+    ...state.adForm,
+    id: null,
+    target_ids: [...state.adForm.target_ids],
+    newFiles: [],
+  };
+  setMessage("Открыта копия объявления. В базу она не записана, пока не нажмёте «Сохранить».");
+}
+
 function assignAdForm(ad) {
   state.adForm = {
     id: ad?.id ?? null,
     title: ad?.title ?? "",
     text: ad?.text ?? "",
+    post_url: ad?.post_url ?? "",
+    link_text: ad?.link_text ?? "",
     timesInput: ad?.times?.join(", ") ?? "",
     interval_days: ad?.interval_days ?? 1,
     is_active: ad?.is_active ?? true,
@@ -586,13 +863,67 @@ function syncSelectedTopic() {
   state.targetForm.topic_title = selected?.title ?? state.targetForm.topic_title;
 }
 
+async function refreshAuth() {
+  const auth = await api("/api/auth");
+  const wasAuthorized = state.auth.authorized;
+  state.auth.checked = true;
+  state.auth.authorized = Boolean(auth.authorized);
+  state.auth.hint = auth.hint || "";
+  state.auth.qr_svg = auth.qr_svg || "";
+  state.auth.needs_password = Boolean(auth.needs_password);
+  if (auth.status) {
+    state.status = auth.status;
+  }
+  if (!wasAuthorized && state.auth.authorized) {
+    setMessage("Telegram подключен.");
+  }
+}
+
+async function submitLoginCode() {
+  try {
+    await api("/api/auth/code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: state.auth.code }),
+    });
+    state.auth.code = "";
+    setMessage("Код отправлен. Ждём подтверждение Telegram.");
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+async function requestLoginCode() {
+  try {
+    await api("/api/auth/request-code", { method: "POST" });
+    setMessage("Запрос кода отправлен. Смотрите чат «Telegram» на телефоне.");
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+async function submitLoginPassword() {
+  try {
+    await api("/api/auth/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: state.auth.password }),
+    });
+    state.auth.password = "";
+    setMessage("Пароль отправлен.");
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
 async function bootstrap() {
   try {
     const data = await api("/api/bootstrap");
     state.status = data.status;
     state.ads = data.ads;
+    state.occupiedTimes = data.occupied_times || [];
     state.targets = data.targets;
-    state.logs = data.logs;
+    state.logs = normalizeLogs(data.logs);
     state.monitor_sources = data.monitor_sources || [];
     state.monitor_rules = data.monitor_rules || [];
     state.monitor_matches = data.monitor_matches || [];
@@ -727,8 +1058,9 @@ async function refreshSummary() {
     api("/api/monitor/matches"),
   ]);
   state.ads = ads.items;
+  state.occupiedTimes = ads.occupied_times || [];
   state.targets = targets.items;
-  state.logs = logs.items;
+  state.logs = normalizeLogs(logs.items);
   state.status = status.status;
   state.monitor_sources = monitorSources.items;
   state.monitor_rules = monitorRules.items;
@@ -744,6 +1076,8 @@ async function saveAd() {
     }
     formData.append("title", state.adForm.title);
     formData.append("text", state.adForm.text);
+    formData.append("post_url", state.adForm.post_url || "");
+    formData.append("link_text", state.adForm.link_text || "");
     formData.append("times", state.adForm.timesInput);
     formData.append("interval_days", state.adForm.interval_days);
     formData.append("is_active", String(state.adForm.is_active));
@@ -850,7 +1184,7 @@ async function reloadScheduler() {
 async function refreshLogs() {
   try {
     const data = await api("/api/logs");
-    state.logs = data.items;
+    state.logs = normalizeLogs(data.items);
     const status = await api("/api/status");
     state.status = status.status;
     setMessage("");
@@ -1002,11 +1336,22 @@ async function runMonitorRuleTest() {
 }
 
 onMounted(async () => {
+  const savedTheme = window.localStorage.getItem("tg-poster-theme");
+  applyTheme(savedTheme || "futuristic");
+
   await bootstrap();
+  try {
+    await refreshAuth();
+  } catch {
+    state.auth.checked = true;
+  }
   window.setInterval(async () => {
     try {
       const status = await api("/api/status");
       state.status = status.status;
+      if (!state.auth.authorized) {
+        await refreshAuth();
+      }
     } catch {
       // Ignore transient polling errors.
     }

@@ -16,7 +16,7 @@ from fastapi.templating import Jinja2Templates
 
 from config import get_settings
 from logger_config import configure_logging
-from repository import Repository
+from repository import Repository, normalize_post_url
 from telegram_service import TelegramService
 
 
@@ -31,7 +31,25 @@ class QueueOnlyTelegramService:
         return
 
     def get_status(self) -> str:
-        return "Worker отделен от web-процесса"
+        return self.repository.get_runtime_value("worker_status") or "Worker не запущен"
+
+    def get_login_info(self) -> dict:
+        return {
+            "status": self.get_status(),
+            "hint": self.repository.get_runtime_value("login_hint"),
+            "qr_svg": self.repository.get_runtime_value("login_qr_svg"),
+            "needs_password": self.repository.get_runtime_value("login_needs_password") == "1",
+            "authorized": self.repository.get_runtime_value("login_authorized") == "1",
+        }
+
+    def submit_login_code(self, code: str) -> None:
+        self.repository.enqueue_system_command("auth_submit_code", code)
+
+    def submit_login_password(self, password: str) -> None:
+        self.repository.enqueue_system_command("auth_submit_password", password)
+
+    def request_login_code(self) -> None:
+        self.repository.enqueue_system_command("auth_request_code")
 
     def refresh_scheduler(self) -> None:
         self.repository.enqueue_system_command("reload_scheduler")
@@ -159,6 +177,8 @@ def serialize_ad_details(ad: dict | None) -> dict | None:
         "target_ids": list(ad["target_ids"]),
         "targets": list(ad["targets"]),
         "times": list(ad["times"]),
+        "post_url": ad.get("post_url") or "",
+        "link_text": ad.get("link_text") or "",
     }
 
 
@@ -264,9 +284,11 @@ def api_error(message: str, status_code: int = 400) -> HTTPException:
 async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.media_dir.mkdir(exist_ok=True)
-    settings.static_dir.mkdir(exist_ok=True)
-    settings.templates_dir.mkdir(exist_ok=True)
     settings.upload_tmp_dir.mkdir(exist_ok=True)
+    if settings.static_dir.parent == settings.base_dir:
+        settings.static_dir.mkdir(exist_ok=True)
+    if settings.templates_dir.parent == settings.base_dir:
+        settings.templates_dir.mkdir(exist_ok=True)
 
     repository = Repository(settings.db_path, settings.media_dir)
     repository.init_db()
@@ -281,6 +303,11 @@ async def lifespan(app: FastAPI):
     else:
         telegram_service = QueueOnlyTelegramService(repository)
         logger.info("Worker отключен в web-процессе. Используется очередь публикаций.")
+
+    _ensure_frontend_assets_mounted(app, settings.frontend_dist_dir)
+    logger.info("Frontend UI path: %s", settings.frontend_dist_dir)
+    if not (settings.frontend_dist_dir / "index.html").exists():
+        logger.warning("Vue frontend не найден (нет index.html). Откройте /app после сборки frontend/dist.")
 
     app.state.settings = settings
     app.state.repository = repository
@@ -297,10 +324,22 @@ async def lifespan(app: FastAPI):
             logger.exception("Ошибка остановки Telegram-сервиса.")
 
 
+def _ensure_frontend_assets_mounted(app: FastAPI, frontend_dist_dir: Path) -> None:
+    assets_dir = frontend_dist_dir / "assets"
+    if not assets_dir.exists():
+        return
+    for route in app.routes:
+        if getattr(route, "name", None) == "frontend-assets":
+            return
+    app.mount("/app/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+
 settings = get_settings()
-settings.static_dir.mkdir(exist_ok=True)
-settings.templates_dir.mkdir(exist_ok=True)
 settings.upload_tmp_dir.mkdir(exist_ok=True)
+if settings.static_dir.parent == settings.base_dir:
+    settings.static_dir.mkdir(exist_ok=True)
+if settings.templates_dir.parent == settings.base_dir:
+    settings.templates_dir.mkdir(exist_ok=True)
 
 templates = Jinja2Templates(directory=str(settings.templates_dir))
 app = FastAPI(title="TG Poster", lifespan=lifespan)
@@ -312,8 +351,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/static", StaticFiles(directory=str(settings.static_dir)), name="static")
-if (settings.frontend_dist_dir / "assets").exists():
-    app.mount("/app/assets", StaticFiles(directory=str(settings.frontend_dist_dir / "assets")), name="frontend-assets")
+_ensure_frontend_assets_mounted(app, settings.frontend_dist_dir)
 
 
 @app.get("/")
@@ -328,12 +366,57 @@ async def vue_app(request: Request):
         raise HTTPException(status_code=503, detail="Vue frontend is not built yet.")
 
     html = index_file.read_text(encoding="utf-8")
-    return html.replace('src="/assets/', 'src="/app/assets/').replace('href="/assets/', 'href="/app/assets/')
+    html = html.replace('src="/assets/', 'src="/app/assets/').replace('href="/assets/', 'href="/app/assets/')
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @app.get("/api/status")
 async def api_status(request: Request) -> dict:
     return serialize_status(request)
+
+
+@app.get("/api/auth")
+async def api_auth(request: Request) -> dict:
+    info = request.app.state.telegram_service.get_login_info()
+    return {
+        "status": info.get("status", ""),
+        "hint": info.get("hint", ""),
+        "qr_svg": info.get("qr_svg", ""),
+        "needs_password": bool(info.get("needs_password")),
+        "authorized": bool(info.get("authorized")),
+    }
+
+
+@app.post("/api/auth/code")
+async def api_auth_code(request: Request) -> dict:
+    payload = await request.json()
+    code = str(payload.get("code", "")).strip()
+    if not code:
+        raise api_error("Введите код.")
+    request.app.state.telegram_service.submit_login_code(code)
+    return {"ok": True}
+
+
+@app.post("/api/auth/password")
+async def api_auth_password(request: Request) -> dict:
+    payload = await request.json()
+    password = str(payload.get("password", ""))
+    if not password:
+        raise api_error("Введите пароль.")
+    request.app.state.telegram_service.submit_login_password(password)
+    return {"ok": True}
+
+
+@app.post("/api/auth/request-code")
+async def api_auth_request_code(request: Request) -> dict:
+    request.app.state.telegram_service.request_login_code()
+    return {"ok": True}
 
 
 @app.get("/api/bootstrap")
@@ -343,6 +426,7 @@ async def api_bootstrap(request: Request) -> dict:
     return {
         "status": serialize_status(request)["status"],
         "ads": [serialize_ad_summary(row) for row in repository.list_ads()],
+        "occupied_times": repository.list_occupied_times(),
         "targets": [serialize_target(row) for row in repository.list_targets()],
         "logs": [serialize_log(row) for row in reversed(repository.list_publish_logs())],
         "monitor_sources": [serialize_monitor_source(row) for row in repository.list_monitor_sources()],
@@ -350,14 +434,19 @@ async def api_bootstrap(request: Request) -> dict:
             serialize_monitor_rule(row, repository.get_monitor_rule_source_ids(int(row["id"])))
             for row in monitor_rule_rows
         ],
-        "monitor_matches": [serialize_monitor_match(row) for row in reversed(repository.list_monitor_matches())],
+        "monitor_matches": [
+            serialize_monitor_match(row) for row in reversed(repository.list_monitor_matches(limit=5))
+        ],
     }
 
 
 @app.get("/api/ads")
 async def api_list_ads(request: Request) -> dict:
     repository = request.app.state.repository
-    return {"items": [serialize_ad_summary(row) for row in repository.list_ads()]}
+    return {
+        "items": [serialize_ad_summary(row) for row in repository.list_ads()],
+        "occupied_times": repository.list_occupied_times(),
+    }
 
 
 @app.get("/api/ads/{ad_id}")
@@ -379,6 +468,8 @@ async def api_save_ad(
     is_active: str = Form(default="true"),
     target_ids: list[int] = Form(default=[]),
     existing_media: str = Form(default=""),
+    post_url: str | None = Form(default=None),
+    link_text: str | None = Form(default=None),
     ad_id: int | None = Form(default=None),
     media_files: list[UploadFile] = File(default=[]),
 ):
@@ -389,6 +480,19 @@ async def api_save_ad(
     title = title.strip()
     text = text.strip()
     existing_media_paths = [line.strip() for line in existing_media.splitlines() if line.strip()]
+    if post_url is not None:
+        try:
+            post_url = normalize_post_url(post_url)
+        except ValueError as exc:
+            raise api_error(str(exc)) from exc
+    if link_text is not None:
+        link_text = link_text.strip()
+    if post_url and not link_text:
+        raise api_error("Укажите фрагмент текста, который будет ссылкой.")
+    if link_text and not post_url:
+        raise api_error("Укажите ссылку на пост.")
+    if link_text and link_text not in text:
+        raise api_error("Фрагмент ссылки не найден в тексте объявления.")
 
     if not title:
         raise api_error("Введите заголовок.")
@@ -422,6 +526,8 @@ async def api_save_ad(
             media_sources,
             target_ids,
             normalized_times,
+            post_url,
+            link_text,
         )
         saved_ad = repository.get_ad(saved_ad_id)
     except Exception as exc:
@@ -654,7 +760,9 @@ async def api_delete_monitor_rule(request: Request, rule_id: int) -> dict:
 @app.get("/api/monitor/matches")
 async def api_list_monitor_matches(request: Request) -> dict:
     repository = request.app.state.repository
-    return {"items": [serialize_monitor_match(row) for row in reversed(repository.list_monitor_matches())]}
+    return {
+        "items": [serialize_monitor_match(row) for row in reversed(repository.list_monitor_matches(limit=5))],
+    }
 
 
 @app.post("/api/monitor/test-rule")

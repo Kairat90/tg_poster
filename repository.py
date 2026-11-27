@@ -1,3 +1,4 @@
+import re
 import shutil
 import sqlite3
 import json
@@ -5,6 +6,20 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+
+def normalize_post_url(value: str) -> str:
+    """Пустая строка или ссылка на конкретный пост Telegram."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("t.me/"):
+        raw = "https://" + raw
+    if not re.fullmatch(r"https://t\.me/(?:c/\d+/\d+|[A-Za-z0-9_]{4,}/\d+)(?:\?[^\s]*)?", raw):
+        raise ValueError(
+            "Ссылка должна вести на пост Telegram: https://t.me/group/123 или https://t.me/c/123/456"
+        )
+    return raw
 
 
 class Repository:
@@ -43,6 +58,8 @@ class Repository:
                     text TEXT NOT NULL,
                     interval_days INTEGER NOT NULL DEFAULT 1,
                     is_active INTEGER NOT NULL DEFAULT 1,
+                    post_url TEXT NOT NULL DEFAULT '',
+                    link_text TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -117,6 +134,11 @@ class Repository:
                     payload TEXT,
                     created_at TEXT NOT NULL,
                     processed_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS monitor_sources (
@@ -221,7 +243,16 @@ class Repository:
                     ON monitor_test_results (run_id, id);
                 """
             )
+            conn.executescript(
+                """
+                DROP INDEX IF EXISTS idx_sulpak_offers_last_seen;
+                DROP TABLE IF EXISTS sulpak_offers;
+                DROP TABLE IF EXISTS sulpak_scan_log;
+                DROP TABLE IF EXISTS sulpak_settings;
+                """
+            )
             self._ensure_targets_columns(conn)
+            self._ensure_ads_columns(conn)
             conn.commit()
 
     def _ensure_targets_columns(self, conn: sqlite3.Connection) -> None:
@@ -233,6 +264,16 @@ class Repository:
             conn.execute("ALTER TABLE targets ADD COLUMN topic_id INTEGER")
         if "topic_title" not in columns:
             conn.execute("ALTER TABLE targets ADD COLUMN topic_title TEXT")
+
+    def _ensure_ads_columns(self, conn: sqlite3.Connection) -> None:
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(ads)").fetchall()
+        }
+        if "post_url" not in columns:
+            conn.execute("ALTER TABLE ads ADD COLUMN post_url TEXT NOT NULL DEFAULT ''")
+        if "link_text" not in columns:
+            conn.execute("ALTER TABLE ads ADD COLUMN link_text TEXT NOT NULL DEFAULT ''")
 
     def list_targets(self) -> list[sqlite3.Row]:
         with closing(self.connect()) as conn:
@@ -356,6 +397,8 @@ class Repository:
             "targets": [dict(row) for row in target_rows],
             "target_ids": [row["id"] for row in target_rows],
             "times": [row["time_of_day"] for row in schedule_rows if row["is_active"]],
+            "post_url": ad["post_url"] or "",
+            "link_text": ad["link_text"] or "",
         }
 
     def save_ad(
@@ -368,26 +411,50 @@ class Repository:
         media_sources: list[str],
         target_ids: list[int],
         times: list[str],
+        post_url: str | None = None,
+        link_text: str | None = None,
     ) -> int:
         now = datetime.now().isoformat(timespec="seconds")
+        stored_post_url = "" if post_url is None else post_url.strip()
+        stored_link_text = "" if link_text is None else link_text.strip()
         with closing(self.connect()) as conn:
             if ad_id is None:
                 cursor = conn.execute(
                     """
-                    INSERT INTO ads (title, text, interval_days, is_active, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO ads (
+                        title, text, interval_days, is_active, post_url, link_text, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (title, text, interval_days, int(is_active), now, now),
+                    (title, text, interval_days, int(is_active), stored_post_url, stored_link_text, now, now),
                 )
                 ad_id = int(cursor.lastrowid)
             else:
+                if post_url is None or link_text is None:
+                    current = conn.execute(
+                        "SELECT post_url, link_text FROM ads WHERE id = ?",
+                        (ad_id,),
+                    ).fetchone()
+                    if post_url is None:
+                        stored_post_url = (current["post_url"] if current else "") or ""
+                    if link_text is None:
+                        stored_link_text = (current["link_text"] if current else "") or ""
                 conn.execute(
                     """
                     UPDATE ads
-                    SET title = ?, text = ?, interval_days = ?, is_active = ?, updated_at = ?
+                    SET title = ?, text = ?, interval_days = ?, is_active = ?, post_url = ?, link_text = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (title, text, interval_days, int(is_active), now, ad_id),
+                    (
+                        title,
+                        text,
+                        interval_days,
+                        int(is_active),
+                        stored_post_url,
+                        stored_link_text,
+                        now,
+                        ad_id,
+                    ),
                 )
                 conn.execute("DELETE FROM ad_targets WHERE ad_id = ?", (ad_id,))
                 conn.execute("DELETE FROM schedules WHERE ad_id = ?", (ad_id,))
@@ -427,6 +494,40 @@ class Repository:
         if ad_media_dir.exists():
             shutil.rmtree(ad_media_dir, ignore_errors=True)
 
+    def list_occupied_times(self) -> list[dict]:
+        """Все времена публикаций постов, по возрастанию часа."""
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    s.time_of_day,
+                    a.id AS ad_id,
+                    a.title,
+                    a.is_active,
+                    a.interval_days
+                FROM schedules s
+                JOIN ads a ON a.id = s.ad_id
+                WHERE s.is_active = 1
+                ORDER BY s.time_of_day, a.title COLLATE NOCASE, a.id
+                """
+            ).fetchall()
+
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row["time_of_day"]] = counts.get(row["time_of_day"], 0) + 1
+
+        return [
+            {
+                "time": row["time_of_day"],
+                "ad_id": row["ad_id"],
+                "title": row["title"],
+                "is_active": bool(row["is_active"]),
+                "interval_days": row["interval_days"],
+                "shared": counts[row["time_of_day"]] > 1,
+            }
+            for row in rows
+        ]
+
     def list_active_schedules(self) -> list[sqlite3.Row]:
         with closing(self.connect()) as conn:
             return conn.execute(
@@ -446,7 +547,7 @@ class Repository:
         with closing(self.connect()) as conn:
             ad = conn.execute(
                 """
-                SELECT id, title, text, interval_days, is_active
+                SELECT id, title, text, interval_days, is_active, post_url, link_text
                 FROM ads
                 WHERE id = ?
                 """,
@@ -479,6 +580,8 @@ class Repository:
             "id": ad["id"],
             "title": ad["title"],
             "text": ad["text"],
+            "post_url": ad["post_url"] or "",
+            "link_text": ad["link_text"] or "",
             "is_active": bool(ad["is_active"]),
             "media_paths": [row["file_path"] for row in media],
             "targets": [dict(row) for row in targets],
@@ -686,6 +789,28 @@ class Repository:
                 return None
             conn.commit()
             return dict(row)
+
+    def set_runtime_value(self, key: str, value: str) -> None:
+        with closing(self.connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_state (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+            conn.commit()
+
+    def get_runtime_value(self, key: str, default: str = "") -> str:
+        with closing(self.connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM runtime_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return default
+        return str(row["value"])
 
     def complete_system_command(self, command_id: int) -> None:
         now = datetime.now().isoformat(timespec="seconds")
